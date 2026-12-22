@@ -23,7 +23,7 @@ if (ipks.length === 0) {
   throw new Error("No .ipk found in release/. Run npm run package:ipk first.");
 }
 const ipkPath = path.join(releaseDir, ipks[0]);
-const tmpDir = path.join(os.tmpdir(), "alder-webos-virtual-ipk");
+const tmpDir = path.join(os.tmpdir(), "alder-webos-nop2p-virtual-ipk");
 fs.rmSync(tmpDir, { recursive: true, force: true });
 fs.mkdirSync(tmpDir, { recursive: true });
 

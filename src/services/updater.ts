@@ -1,6 +1,6 @@
 import { fetchJson } from "./http";
 
-export const CURRENT_VERSION = "1.0.0";
+export const CURRENT_VERSION = "1.1.0";
 const REPO = "mountaincastle47/Alder-webOS-NoP2P";
 
 export interface UpdateCheckResult {

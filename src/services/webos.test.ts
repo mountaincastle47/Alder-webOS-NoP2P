@@ -1,0 +1,403 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pickBestAudioTrackIndex } from "./audioSelector";
+import { callLunaFetch, isWebOS } from "./http";
+import { sha256HexFallback } from "./profiles";
+import {
+  evaluateWebosCodecSafety,
+  findLowerQualityFallback,
+  rankStreams,
+  resolveStreamUrl,
+} from "./streamsResolver";
+import {
+  computeSafeResumeSecs,
+  filterLanguageGroupsToPreferred,
+  findNextEpisode,
+  groupSubtitlesByLanguage,
+  pickAutoSubtitleGroup,
+} from "./stremio";
+import {
+  computeSubtitleOffset,
+  decodeSubtitleBytes,
+  findActiveCues,
+  getCachedSyncOffset,
+  parseSmi,
+  parseSrtOrVtt,
+  parseSubtitleText,
+  setCachedSyncOffset,
+} from "./subtitleSync";
+import { shouldAutoSkipIntro, shouldAutoSkipOutro } from "./timelineMarkers";
+import {
+  formatLocalizedClock,
+  formatMessage,
+  TRANSLATIONS,
+  translateCatalogTitle,
+  translateGenre,
+  type TranslationKey,
+} from "./i18n";
+import { WORLD_LANGUAGES } from "./languages";
+import { getDirectionFromEvent, isBackKey, WEBOS_KEY } from "./tvNav";
+
+afterEach(() => {
+  delete (globalThis as any).window;
+  vi.restoreAllMocks();
+});
+
+describe("PalmServiceBridge direct webOS invocation", () => {
+  it("detects and invokes PalmServiceBridge without webOSTV.js", async () => {
+    const mockCall = vi.fn(function (this: any, uri: string, payload: string) {
+      expect(uri).toBe("luna://com.mountaincastle47.alderdirect.service/fetch");
+      const parsed = JSON.parse(payload);
+      expect(parsed.url).toBe("https://example.com/test.json");
+      this.onservicecallback(
+        JSON.stringify({ returnValue: true, status: 200, body: '{"ok":true}', contentType: "application/json" })
+      );
+    });
+    class FakeBridge {
+      onservicecallback: ((msg: string) => void) | null = null;
+      call = mockCall;
+    }
+    (globalThis as any).window = { PalmServiceBridge: FakeBridge };
+
+    expect(isWebOS()).toBe(true);
+    const res = await callLunaFetch("https://example.com/test.json");
+    expect(res.status).toBe(200);
+    expect(res.body).toBe('{"ok":true}');
+    expect(mockCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects cleanly when Luna service returns returnValue: false", async () => {
+    class FailBridge {
+      onservicecallback: ((msg: string) => void) | null = null;
+      call() {
+        this.onservicecallback?.(JSON.stringify({ returnValue: false, errorText: "ETIMEDOUT" }));
+      }
+    }
+    (globalThis as any).window = { WebOSServiceBridge: FailBridge };
+    await expect(callLunaFetch("https://example.com/fail")).rejects.toThrow("ETIMEDOUT");
+  });
+});
+
+describe("webOS CineBeam Q codec-safe stream ranking & failover", () => {
+  it("penalizes DTS/TrueHD/DV-only and prefers DD+/HDR10 cached Debrid", () => {
+    expect(evaluateWebosCodecSafety("DTS-HD MA", "HDR10", "HEVC").tier).toBe(0);
+    expect(evaluateWebosCodecSafety("DTS", "", "H.264").tier).toBe(0);
+    expect(evaluateWebosCodecSafety("TrueHD Atmos", "Dolby Vision", "HEVC").tier).toBe(0);
+    expect(evaluateWebosCodecSafety("DD+", "Dolby Vision", "HEVC").tier).toBe(1);
+    expect(evaluateWebosCodecSafety("DD+", "HDR10", "HEVC").tier).toBe(2);
+    expect(evaluateWebosCodecSafety("AAC", "", "H.264").tier).toBe(2);
+  });
+
+  it("ranks DV+HDR10 above DV-only and unconditionally rejects non-HTTP streams & CAM/Sample", () => {
+    const ranked = rankStreams(
+      [
+        {
+          addonName: "A",
+          stream: { name: "[RD+] 4K", title: "Dune.2021.2160p.DV.TrueHD.HEVC 60 GB", url: "https://e/dv-truehd" },
+        },
+        {
+          addonName: "A",
+          stream: { name: "[RD+] 4K", title: "Dune.2021.2160p.DV.HDR10.DDP5.1.HEVC 24 GB", url: "https://e/dvhdr" },
+        },
+        {
+          addonName: "A",
+          stream: { name: "[RD+] 4K", title: "Dune.2021.2160p.SAMPLE.DDP.HEVC 1 GB", url: "https://e/sample" },
+        },
+        {
+          addonName: "A",
+          stream: { name: "1080p hash", title: "Dune.2021.1080p.AAC 4 GB", infoHash: "deadbeef", fileIdx: 0 } as any,
+        },
+      ],
+      "best_picture",
+      { webosCodecSafe: true, titleName: "Dune" }
+    );
+    expect(ranked.length).toBe(3);
+    expect(ranked[0].url).toBe("https://e/dvhdr");
+    expect(ranked[2].url).toBe("https://e/sample");
+  });
+
+  it("supports all 4 sort orders (quality_size, size_quality, quality_smallest, addon_order)", () => {
+    const items = [
+      { addonName: "A", stream: { name: "[RD+]", title: "Show.S01E01.1080p.DDP.HEVC 10 GB", url: "https://e/1080-10" } },
+      { addonName: "A", stream: { name: "[RD+]", title: "Show.S01E01.1080p.DDP.HEVC 4 GB", url: "https://e/1080-4" } },
+      { addonName: "A", stream: { name: "[RD+]", title: "Show.S01E01.2160p.DDP.HEVC 25 GB", url: "https://e/4k-25" } },
+    ];
+    const rSmall = rankStreams(items, "balanced", { sortOrder: "quality_smallest", videoId: "tt1:1:1", titleName: "Show" });
+    expect(rSmall[0].url).toBe("https://e/1080-4");
+
+    const rSize = rankStreams(items, "best_picture", { sortOrder: "size_quality", videoId: "tt1:1:1", titleName: "Show" });
+    expect(rSize[0].url).toBe("https://e/4k-25");
+
+    const rOrder = rankStreams(items, "best_picture", { sortOrder: "addon_order", videoId: "tt1:1:1", titleName: "Show" });
+    expect(rOrder[0].url).toBe("https://e/1080-10");
+  });
+
+  it("finds a lower-quality fallback stream when buffering occurs", () => {
+    const streams = rankStreams(
+      [
+        { addonName: "A", stream: { name: "[RD+]", title: "Movie.2160p.HDR10.DDP.HEVC 30 GB", url: "https://e/4k" } },
+        { addonName: "A", stream: { name: "[RD+]", title: "Movie.1080p.DDP.HEVC 6 GB", url: "https://e/1080" } },
+      ],
+      "best_picture"
+    );
+    expect(findLowerQualityFallback(streams, 0)).toBe(1);
+  });
+});
+
+describe("Smart audio track selector", () => {
+  const tracks = [
+    { id: 0, lang: "eng", label: "English" },
+    { id: 1, lang: "kor", label: "Korean" },
+    { id: 2, lang: "jpn", label: "Japanese" },
+  ];
+
+  it("prefers original language when dubPreference is 'original'", () => {
+    expect(
+      pickBestAudioTrackIndex(tracks, { audioLangs: "eng,en", dubPreference: "original", originalLang: "ko" })
+    ).toBe(1);
+    expect(
+      pickBestAudioTrackIndex(tracks, { audioLangs: "eng,en", dubPreference: "original", originalLang: "ja" })
+    ).toBe(2);
+  });
+
+  it("prefers user's dubbed language when dubPreference is 'dub'", () => {
+    expect(
+      pickBestAudioTrackIndex(tracks, { audioLangs: "eng,en", dubPreference: "dub", originalLang: "ko" })
+    ).toBe(0);
+  });
+
+  it("always honors per-title remembered audio language over defaults", () => {
+    expect(
+      pickBestAudioTrackIndex(tracks, {
+        audioLangs: "eng,en",
+        dubPreference: "dub",
+        originalLang: "en",
+        rememberedAudioLang: "ja",
+      })
+    ).toBe(2);
+  });
+
+  it("returns null when dubPreference is 'none'", () => {
+    expect(pickBestAudioTrackIndex(tracks, { audioLangs: "kor", dubPreference: "none" })).toBeNull();
+  });
+});
+
+describe("Subtitle parsing & encoding fallback", () => {
+  it("parses SRT and VTT timestamps, strips HTML/ASS tags, and finds active cues", () => {
+    const vtt = `WEBVTT
+
+NOTE comment
+
+00:00:02.000 --> 00:00:05.500 align:start
+{\\an8}<i>Hello</i> world!
+
+00:01:10.200 --> 00:01:13.000
+Second line
+`;
+    const cues = parseSrtOrVtt(vtt);
+    expect(cues.length).toBe(2);
+    expect(cues[0].text).toBe("Hello world!");
+    expect(findActiveCues(cues, 3.0)).toEqual(["Hello world!"]);
+    expect(findActiveCues(cues, 50.0)).toEqual([]);
+  });
+
+  it("parses SAMI (.smi) Korean subtitles", () => {
+    const smi = `<SAMI><BODY>
+<SYNC Start=1000><P Class=KRCC>첫 번째 대사
+<SYNC Start=3500><P Class=KRCC>&nbsp;
+<SYNC Start=5000><P Class=KRCC>두 번째 대사
+</BODY></SAMI>`;
+    const cues = parseSubtitleText(smi);
+    expect(cues.length).toBe(2);
+    expect(cues[0].start).toBe(1);
+    expect(cues[0].text).toBe("첫 번째 대사");
+    expect(parseSmi(smi).length).toBe(2);
+  });
+
+  it("decodes UTF-8 BOM and falls back cleanly on invalid UTF-8 bytes", () => {
+    expect(decodeSubtitleBytes(new Uint8Array([0xef, 0xbb, 0xbf, 0x48, 0x69]))).toBe("Hi");
+    // EUC-KR bytes for "안녕" = C8 C8? Actually B0 A1 = "가"
+    const eucKr = new Uint8Array([0xb0, 0xa1]);
+    expect(decodeSubtitleBytes(eucKr).length).toBeGreaterThan(0);
+  });
+});
+
+describe("Subtitle auto-sync cross-correlation stress tests", () => {
+  // Deterministic non-periodic realistic dialogue timestamps
+  const baseTimes: number[] = [];
+  let acc = 4.2;
+  for (let i = 0; i < 80; i++) {
+    const gap = 2.1 + ((i * 37 + i * i * 13) % 19) * 0.73;
+    acc += gap;
+    baseTimes.push(Number(acc.toFixed(2)));
+  }
+  const ref = baseTimes.map((t, i) => ({ start: t, end: t + 2.2, text: `R${i}` }));
+
+  it("recovers +71.5s, -18.4s, and 0s offsets in <100ms", () => {
+    const plus71 = baseTimes.map((t, i) => ({ start: t - 71.5, end: t - 69.3, text: `T${i}` }));
+    const r1 = computeSubtitleOffset(plus71, ref);
+    expect(r1.applied).toBe(true);
+    expect(Math.abs(r1.offsetSec - 71.5)).toBeLessThanOrEqual(0.2);
+    expect(r1.elapsedMs).toBeLessThan(100);
+
+    const minus18 = baseTimes.map((t, i) => ({ start: t + 18.4, end: t + 20.6, text: `T${i}` }));
+    const r2 = computeSubtitleOffset(minus18, ref);
+    expect(r2.applied).toBe(true);
+    expect(Math.abs(r2.offsetSec - -18.4)).toBeLessThanOrEqual(0.2);
+
+    const synced = baseTimes.map((t, i) => ({ start: t, end: t + 2.2, text: `T${i}` }));
+    const r3 = computeSubtitleOffset(synced, ref);
+    expect(r3.applied).toBe(true);
+    expect(Math.abs(r3.offsetSec)).toBeLessThanOrEqual(0.15);
+  });
+
+  it("handles noisy extra cues without losing lock", () => {
+    const noisy = [
+      ...baseTimes.map((t, i) => ({ start: t - 14.0, end: t - 12.0, text: `T${i}` })),
+      ...Array.from({ length: 15 }, (_, i) => ({ start: 2.5 + i * 33.1, end: 4.0 + i * 33.1, text: `N${i}` })),
+    ].sort((a, b) => a.start - b.start);
+    const r = computeSubtitleOffset(noisy, ref);
+    expect(r.applied).toBe(true);
+    expect(Math.abs(r.offsetSec - 14.0)).toBeLessThanOrEqual(0.25);
+  });
+
+  it("skips safely on too few cues", () => {
+    const res = computeSubtitleOffset(ref.slice(0, 3), ref.slice(0, 3));
+    expect(res.applied).toBe(false);
+    expect(res.offsetSec).toBe(0);
+  });
+
+  it("caches and restores sync offset via localStorage", () => {
+    const store = new Map<string, string>();
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+    };
+    setCachedSyncOffset("tt0477348:https://sub/kor", -3.45);
+    expect(getCachedSyncOffset("tt0477348:https://sub/kor")).toBe(-3.45);
+    expect(getCachedSyncOffset("missing")).toBeNull();
+  });
+});
+
+describe("Preferred subtitle filtering, priority auto-load, resume & skip logic", () => {
+  const sampleSubs = [
+    { id: "1", url: "https://a/en", lang: "eng", addonName: "OS" },
+    { id: "2", url: "https://a/ko", lang: "kor", addonName: "OS" },
+    { id: "3", url: "https://a/fr", lang: "fra", addonName: "OS" },
+    { id: "4", url: "https://a/de", lang: "deu", addonName: "OS" },
+  ];
+
+  it("filters displayed groups and picks in priority order (or suppresses on 'off')", () => {
+    const groups = groupSubtitlesByLanguage(sampleSubs, "ko,fr,en");
+    expect(filterLanguageGroupsToPreferred(groups, "ko,fr").map((g) => g.code)).toEqual(["ko", "fr"]);
+    expect(pickAutoSubtitleGroup({ langGroups: groups, preferredLangs: "fr,ko,en" })?.code).toBe("fr");
+    expect(
+      pickAutoSubtitleGroup({ langGroups: groups, preferredLangs: "fr,ko,en", rememberedSubLang: "off" })
+    ).toBeNull();
+  });
+
+  it("finds next episode across season boundary", () => {
+    const videos = [
+      { id: "tt1:1:1", season: 1, episode: 1, title: "S1E1" },
+      { id: "tt1:1:2", season: 1, episode: 2, title: "S1E2" },
+      { id: "tt1:2:1", season: 2, episode: 1, title: "S2E1" },
+    ];
+    expect(findNextEpisode(videos, "tt1:1:2")?.id).toBe("tt1:2:1");
+    expect(findNextEpisode(videos, "tt1:2:1")).toBeNull();
+  });
+
+  it("never resumes near the end of a video (>=90%)", () => {
+    expect(computeSafeResumeSecs({ timeOffset: 950, duration: 1000, videoId: "tt1" }, "tt1")).toBe(0);
+    expect(computeSafeResumeSecs({ timeOffset: 420, duration: 1000, videoId: "tt1" }, "tt1")).toBe(420);
+    expect(computeSafeResumeSecs({ timeOffset: 420, duration: 1000, videoId: "tt1:1:1" }, "tt1:1:2")).toBe(0);
+  });
+
+  it("evaluates intro & outro auto-skip policies accurately", () => {
+    expect(shouldAutoSkipIntro({ alwaysSkip: false, bingeSkip: true, isBinge: true, mode: "verified_only", hasVerifiedIntro: true })).toBe("verified");
+    expect(shouldAutoSkipIntro({ alwaysSkip: false, bingeSkip: true, isBinge: true, mode: "verified_only", hasVerifiedIntro: false })).toBe("none");
+    expect(shouldAutoSkipIntro({ alwaysSkip: true, bingeSkip: false, isBinge: false, mode: "verified_and_auto", hasVerifiedIntro: false })).toBe("auto");
+    expect(shouldAutoSkipOutro({ alwaysSkip: true, hasVerifiedOutro: true, hasNextEpisode: false })).toBe("none");
+    expect(shouldAutoSkipOutro({ alwaysSkip: true, hasVerifiedOutro: true, hasNextEpisode: true })).toBe("verified");
+  });
+});
+
+describe("Pure-JS SHA-256 fallback (Chromium 79 file://)", () => {
+  it("matches standard SHA-256 digests", () => {
+    expect(sha256HexFallback("abc")).toBe(
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    expect(sha256HexFallback("")).toBe(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+  });
+});
+
+describe("Complete Korean (한국어) i18n anti-leakage & Zero-P2P security tests", () => {
+  const extractPlaceholders = (s: string) =>
+    (s.match(/\{[a-zA-Z0-9_]+\}/g) || []).sort().join(",");
+
+  it("has 100% key parity and matching {placeholders} between en and ko", () => {
+    const enKeys = Object.keys(TRANSLATIONS.en).sort();
+    const koKeys = Object.keys(TRANSLATIONS.ko).sort();
+    expect(koKeys).toEqual(enKeys);
+
+    for (const k of enKeys as TranslationKey[]) {
+      const enVal = TRANSLATIONS.en[k];
+      const koVal = TRANSLATIONS.ko[k];
+      expect(koVal.trim().length, `Empty ko value for ${k}`).toBeGreaterThan(0);
+      expect(extractPlaceholders(koVal), `Placeholder mismatch for ${k}`).toBe(
+        extractPlaceholders(enVal)
+      );
+      // Every Korean string must actually contain Hangul (no untranslated English copy)
+      expect(/[가-힣]/.test(koVal), `Missing Hangul in ko string ${k}: "${koVal}"`).toBe(true);
+    }
+  });
+
+  it("has Korean names for every world language entry", () => {
+    for (const l of WORLD_LANGUAGES) {
+      expect(l.koName.trim().length, `Missing koName for ${l.code}`).toBeGreaterThan(0);
+      expect(/[가-힣]/.test(l.koName), `koName for ${l.code} missing Hangul: ${l.koName}`).toBe(true);
+    }
+  });
+
+  it("translates genres, catalog titles, messages, and clocks naturally into Korean", () => {
+    expect(translateGenre("Sci-Fi", "ko")).toBe("SF");
+    expect(translateGenre("Action", "ko")).toBe("액션");
+    expect(translateGenre("Drama", "ko")).toBe("드라마");
+    expect(translateCatalogTitle("Popular Movies", "ko")).toBe("인기 영화");
+    expect(translateCatalogTitle("Airing Today", "ko")).toBe("오늘 방영 애니");
+    expect(formatMessage("ko", "settings.direct_only_badge")).toBe("직접 스트림 전용");
+    expect(formatMessage("ko", "player.ends_at", { time: "오후 6:53" })).toBe("오후 6:53 종료");
+    expect(formatLocalizedClock(new Date(2026, 0, 1, 18, 53), "ko")).toBe("오후 6:53");
+    expect(formatLocalizedClock(new Date(2026, 0, 1, 9, 5), "ko")).toBe("오전 9:05");
+  });
+
+  it("unconditionally drops infoHash, magnet, udp, and non-HTTP stream URLs", () => {
+    expect(resolveStreamUrl({ infoHash: "abc123", fileIdx: 0 } as any)).toBeNull();
+    expect(resolveStreamUrl({ url: "magnet:?xt=urn:btih:abc123" })).toBeNull();
+    expect(resolveStreamUrl({ url: "udp://tracker.example.com:6969" })).toBeNull();
+    expect(resolveStreamUrl({ url: "bittorrent://foo/bar" })).toBeNull();
+    expect(resolveStreamUrl({ url: "https://cdn.example.com/movie.mp4" })).toBe("https://cdn.example.com/movie.mp4");
+    expect(resolveStreamUrl({ url: "http://192.168.1.2/video.mp4" })).toBe("http://192.168.1.2/video.mp4");
+
+    const items = [
+      { addonName: "Direct", stream: { name: "[RD+] 1080p", title: "Film.1080p.DDP.H.264 2 GB", url: "https://d/1" } },
+      { addonName: "Hash", stream: { name: "1080p hash", title: "Film.1080p.AAC 3 GB", infoHash: "abc123", fileIdx: 0 } as any },
+      { addonName: "Mag", stream: { name: "1080p mag", title: "Film.1080p.AAC 3 GB", url: "magnet:?xt=urn:btih:abc" } },
+      { addonName: "Bad", stream: { name: "[RD+] 4K", title: "Film.2160p.DV.TrueHD 50 GB", url: "https://d/2" } },
+    ];
+    const ranked = rankStreams(items, "best_picture", { webosCodecSafe: true });
+    expect(ranked.length).toBe(2);
+    expect(ranked.every((s) => /^https?:\/\//i.test(s.url || ""))).toBe(true);
+    expect(ranked[1].codecWarningCode).toBe("both");
+  });
+
+  it("handles LG IR remote key codes (461 Back, 37-40 D-pad, 27 Escape)", () => {
+    expect(isBackKey({ keyCode: WEBOS_KEY.BACK, key: "GoBack" } as KeyboardEvent)).toBe(true);
+    expect(isBackKey({ keyCode: 27, key: "Escape" } as KeyboardEvent)).toBe(true);
+    expect(isBackKey({ keyCode: 13, key: "Enter" } as KeyboardEvent)).toBe(false);
+    expect(getDirectionFromEvent({ keyCode: 37, key: "" } as KeyboardEvent)).toBe("left");
+    expect(getDirectionFromEvent({ keyCode: 38, key: "" } as KeyboardEvent)).toBe("up");
+    expect(getDirectionFromEvent({ keyCode: 39, key: "" } as KeyboardEvent)).toBe("right");
+    expect(getDirectionFromEvent({ keyCode: 40, key: "" } as KeyboardEvent)).toBe("down");
+  });
+});

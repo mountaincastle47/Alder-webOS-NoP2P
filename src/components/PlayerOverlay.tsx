@@ -1,0 +1,824 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  FastForward,
+  Layers,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+  SkipForward,
+  Subtitles,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { useI18n } from "../services/i18n";
+import { findWorldLang, parseLangPrefs } from "../services/languages";
+import {
+  filterLanguageGroupsToPreferred,
+  groupSubtitlesByLanguage,
+  normalizeSubtitleLang,
+  rankSubtitleCandidates,
+} from "../services/stremio";
+import { findActiveCues, type SubtitleCue } from "../services/subtitleSync";
+import { focusInitialInScope, getDirectionFromEvent, isBackKey, WEBOS_KEY } from "../services/tvNav";
+import type { AddonSubtitle, RankedStream, TimelineMarker } from "../services/types";
+
+export interface EmbeddedTrackInfo {
+  id: number;
+  label: string;
+  lang: string;
+  selected: boolean;
+}
+
+interface Props {
+  title: string;
+  subtitle?: string;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  streamUrl: string;
+  timePos: number;
+  duration: number;
+  bufferedEnd: number;
+  paused: boolean;
+  buffering: boolean;
+  muted: boolean;
+  streams: RankedStream[];
+  currentStreamIdx: number;
+  addonSubtitles: AddonSubtitle[];
+  addonSubsLoading: boolean;
+  preferredSubLangs: string;
+  rememberedSubLang?: string | null;
+  activeSubLang?: string | null;
+  activeSubCues: SubtitleCue[];
+  activeSubLabel?: string;
+  subDelaySec: number;
+  subPos: number;
+  subScale: number;
+  subColor: string;
+  subAutoSyncStatus: string;
+  playbackSpeed: number;
+  lowerQualityOfferLabel?: string | null;
+  embeddedAudioTracks: EmbeddedTrackInfo[];
+  embeddedTextTracks: EmbeddedTrackInfo[];
+  markers: TimelineMarker[];
+  notifySkipText: string;
+  failoverBanner: string | null;
+  nextEpisodeTitle?: string;
+  playbackError: string | null;
+  onBack: () => void;
+  onTogglePause: () => void;
+  onSeek: (targetSec: number) => void;
+  onToggleMute: () => void;
+  onSelectStream: (idx: number) => void;
+  onSwitchNextStream: () => void;
+  onAcceptLowerQuality?: () => void;
+  onSelectAudioTrack: (idx: number) => void;
+  onSelectEmbeddedSub: (idx: number | null) => void;
+  onSelectAddonSubtitle: (sub: AddonSubtitle) => void;
+  onSelectSubOff: () => void;
+  onSubDelayChange: (deltaSec: number) => void;
+  onSubDelayReset: () => void;
+  onAutoSyncNow: () => void;
+  onSubPosChange: (pos: number) => void;
+  onSubScaleChange: (scale: number) => void;
+  onSubColorChange: (color: string) => void;
+  onSpeedChange: (speed: number) => void;
+  onSkipActiveMarker: () => void;
+  onPlayNextEpisode?: () => void;
+}
+
+function fmtTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
+export const PlayerOverlay: React.FC<Props> = ({
+  title,
+  subtitle,
+  videoRef,
+  streamUrl,
+  timePos,
+  duration,
+  bufferedEnd,
+  paused,
+  buffering,
+  muted,
+  streams,
+  currentStreamIdx,
+  addonSubtitles,
+  addonSubsLoading,
+  preferredSubLangs,
+  rememberedSubLang,
+  activeSubLang,
+  activeSubCues,
+  activeSubLabel,
+  subDelaySec,
+  subPos,
+  subScale,
+  subColor,
+  subAutoSyncStatus,
+  playbackSpeed,
+  lowerQualityOfferLabel,
+  embeddedAudioTracks,
+  embeddedTextTracks,
+  markers,
+  notifySkipText,
+  failoverBanner,
+  nextEpisodeTitle,
+  playbackError,
+  onBack,
+  onTogglePause,
+  onSeek,
+  onToggleMute,
+  onSelectStream,
+  onSwitchNextStream,
+  onAcceptLowerQuality,
+  onSelectAudioTrack,
+  onSelectEmbeddedSub,
+  onSelectAddonSubtitle,
+  onSelectSubOff,
+  onSubDelayChange,
+  onSubDelayReset,
+  onAutoSyncNow,
+  onSubPosChange,
+  onSubScaleChange,
+  onSubColorChange,
+  onSpeedChange,
+  onSkipActiveMarker,
+  onPlayNextEpisode,
+}) => {
+  const { lang, t, tLangName, formatClock } = useI18n();
+  const [hudVisible, setHudVisible] = useState(true);
+  const [drawer, setDrawer] = useState<"none" | "subs" | "sources">("none");
+  const [expandedLangCode, setExpandedLangCode] = useState<string | null>(null);
+  const [subFilter, setSubFilter] = useState("");
+  const [nowClock, setNowClock] = useState(() => new Date());
+  const hideTimerRef = useRef<number | undefined>(undefined);
+
+  const wakeHud = () => {
+    setHudVisible(true);
+    if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    if (drawer === "none" && !paused) {
+      hideTimerRef.current = window.setTimeout(() => setHudVisible(false), 4200);
+    }
+  };
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowClock(new Date()), 10000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (drawer !== "none" || paused) {
+      setHudVisible(true);
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    } else {
+      wakeHud();
+    }
+    if (drawer !== "none") {
+      const tId = window.setTimeout(() => focusInitialInScope(), 30);
+      return () => {
+        window.clearTimeout(tId);
+        if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      };
+    }
+    return () => {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+    };
+  }, [drawer, paused]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput = target && target.tagName.toLowerCase() === "input";
+      if (inInput) {
+        if (isBackKey(e)) {
+          target.blur();
+          e.preventDefault();
+        }
+        return;
+      }
+
+      if (isBackKey(e)) {
+        if (drawer !== "none") {
+          setDrawer("none");
+        } else if (hudVisible) {
+          setHudVisible(false);
+        } else {
+          onBack();
+        }
+        e.preventDefault();
+        return;
+      }
+
+      if (drawer !== "none") return;
+
+      const dir = getDirectionFromEvent(e);
+      if (e.key === " " || e.key === "MediaPlayPause") {
+        wakeHud();
+        onTogglePause();
+        e.preventDefault();
+      } else if (e.keyCode === WEBOS_KEY.PLAY) {
+        wakeHud();
+        if (paused) onTogglePause();
+        e.preventDefault();
+      } else if (e.keyCode === WEBOS_KEY.PAUSE) {
+        wakeHud();
+        if (!paused) onTogglePause();
+        e.preventDefault();
+      } else if (e.keyCode === WEBOS_KEY.STOP) {
+        onBack();
+        e.preventDefault();
+      } else if (e.keyCode === WEBOS_KEY.REWIND) {
+        wakeHud();
+        onSeek(Math.max(0, timePos - 10));
+        e.preventDefault();
+      } else if (e.keyCode === WEBOS_KEY.FAST_FORWARD) {
+        wakeHud();
+        onSeek(Math.min(duration || timePos + 10, timePos + 10));
+        e.preventDefault();
+      } else if (e.key === "Tab") {
+        if (notifySkipText) {
+          onSkipActiveMarker();
+          e.preventDefault();
+        }
+      } else if (!hudVisible && (dir === "left" || dir === "right")) {
+        // Hidden HUD: Left/Right seeks immediately
+        wakeHud();
+        onSeek(dir === "left" ? Math.max(0, timePos - 10) : Math.min(duration || timePos + 10, timePos + 10));
+        e.preventDefault();
+      } else if (!hudVisible && (dir === "up" || dir === "down")) {
+        // Hidden HUD: Up/Down wakes HUD and focuses Play/Pause button
+        wakeHud();
+        window.setTimeout(() => {
+          const playBtn = document.querySelector(".primary-play-btn") as HTMLElement | null;
+          if (playBtn) playBtn.focus();
+        }, 30);
+        e.preventDefault();
+      } else if (!hudVisible && (e.key === "Enter" || e.keyCode === WEBOS_KEY.ENTER)) {
+        wakeHud();
+        onTogglePause();
+        e.preventDefault();
+      } else if (hudVisible && dir) {
+        // Visible HUD: let global spatial D-pad navigate between HUD buttons cleanly
+        wakeHud();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawer, hudVisible, paused, timePos, duration, notifySkipText, onBack, onTogglePause, onSeek, onSkipActiveMarker]);
+
+  const activeCueLines = useMemo(() => {
+    if (activeSubCues.length === 0) return [];
+    return findActiveCues(activeSubCues, timePos - subDelaySec);
+  }, [activeSubCues, timePos, subDelaySec]);
+
+  const allGroups = useMemo(
+    () => groupSubtitlesByLanguage(addonSubtitles, preferredSubLangs),
+    [addonSubtitles, preferredSubLangs]
+  );
+  const preferredCodes = useMemo(() => parseLangPrefs(preferredSubLangs), [preferredSubLangs]);
+
+  const langMatches = (raw: string, prefCode: string): boolean => {
+    const n = normalizeSubtitleLang(raw).code;
+    return n === prefCode || raw.toLowerCase().startsWith(prefCode.toLowerCase());
+  };
+
+  const visibleGroups = useMemo(() => {
+    const q = subFilter.trim().toLowerCase();
+    if (q) {
+      return allGroups.filter((g) => {
+        const localized = tLangName(g.code).toLowerCase();
+        return g.name.toLowerCase().includes(q) || localized.includes(q) || g.code.toLowerCase().includes(q);
+      });
+    }
+    return filterLanguageGroupsToPreferred(
+      allGroups,
+      preferredSubLangs,
+      activeSubLang || rememberedSubLang || undefined
+    );
+  }, [allGroups, preferredSubLangs, subFilter, activeSubLang, rememberedSubLang, tLangName]);
+
+  const visibleEmbeddedSubs = useMemo(() => {
+    if (preferredCodes.length === 0) return embeddedTextTracks;
+    const filtered = embeddedTextTracks.filter((tr) => {
+      if (tr.selected) return true;
+      return preferredCodes.some((p) => langMatches(tr.lang, p));
+    });
+    return filtered.length > 0 ? filtered : embeddedTextTracks;
+  }, [embeddedTextTracks, preferredCodes]);
+
+  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (timePos / duration) * 100)) : 0;
+  const bufferPct = duration > 0 ? Math.min(100, Math.max(0, (bufferedEnd / duration) * 100)) : 0;
+  const remainingSec = Math.max(0, duration - timePos);
+  const endClock = new Date(nowClock.getTime() + remainingSec * 1000);
+  const curStream = streams[currentStreamIdx];
+
+  const showNextEpCard = Boolean(nextEpisodeTitle && duration > 120 && remainingSec <= 90 && remainingSec > 0);
+
+  const formatWarning = (s: RankedStream): string | null => {
+    if (!s.codecWarningCode) return null;
+    if (s.codecWarningCode === "both") {
+      return `${t("sources.warn_audio", { audio: s.audio })} · ${t("sources.warn_dv")}`;
+    }
+    if (s.codecWarningCode === "unsupported_audio") {
+      return t("sources.warn_audio", { audio: s.audio });
+    }
+    return t("sources.warn_dv");
+  };
+
+  return (
+    <div
+      className="player-root"
+      onMouseMove={wakeHud}
+      onClick={() => {
+        if (drawer !== "none") return;
+        wakeHud();
+      }}
+    >
+      <video
+        ref={videoRef}
+        src={streamUrl}
+        className="player-video"
+        autoPlay
+        playsInline
+        preload="auto"
+      />
+
+      {/* Custom HTML Subtitle Overlay */}
+      {activeCueLines.length > 0 && (
+        <div
+          className="player-sub-overlay"
+          style={{
+            top: `${Math.max(4, Math.min(96, subPos))}%`,
+            transform: "translate(-50%, -100%)",
+          }}
+        >
+          {activeCueLines.map((line, i) => (
+            <div
+              key={i}
+              className="player-sub-line"
+              style={{
+                color: subColor || "#FFFFFF",
+                fontSize: `${Math.round(36 * (subScale || 1.0))}px`,
+              }}
+            >
+              {line}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Buffering Spinner */}
+      {buffering && !playbackError && (
+        <div className="player-center-status">
+          <div className="spinner" />
+          <div style={{ marginTop: 12, fontSize: 16, color: "#e5e7eb" }}>{t("player.buffering")}</div>
+        </div>
+      )}
+
+      {/* Playback Error */}
+      {playbackError && (
+        <div className="player-center-status error-box">
+          <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>{t("player.error_title")}</div>
+          <div style={{ fontSize: 14, color: "rgba(255,255,255,0.8)", marginBottom: 14 }}>
+            {playbackError}
+          </div>
+          <div style={{ display: "flex", justifyContent: "center" }}>
+            <button className="btn-primary" style={{ marginRight: 10 }} onClick={onSwitchNextStream}>
+              {t("player.try_next")}
+            </button>
+            <button className="btn-secondary" onClick={onBack}>
+              {t("common.back")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Failover Toast */}
+      {failoverBanner && (
+        <div className="player-top-toast">{failoverBanner}</div>
+      )}
+
+      {/* Lower-Quality Buffering Offer */}
+      {lowerQualityOfferLabel && onAcceptLowerQuality && (
+        <div
+          className="player-top-toast"
+          style={{ top: failoverBanner ? 140 : 90, display: "flex", alignItems: "center" }}
+        >
+          <span style={{ marginRight: 12 }}>{t("player.buffering_repeat")}</span>
+          <button
+            className="btn-primary"
+            style={{ padding: "5px 12px", fontSize: 13 }}
+            onClick={onAcceptLowerQuality}
+          >
+            {t("player.switch_to", { quality: lowerQualityOfferLabel })}
+          </button>
+        </div>
+      )}
+
+      {/* Skip Intro / Outro Pill */}
+      {notifySkipText && (
+        <button className="skip-pill" onClick={onSkipActiveMarker}>
+          <SkipForward size={16} style={{ marginRight: 8 }} />
+          {notifySkipText}
+        </button>
+      )}
+
+      {/* Next Episode Card */}
+      {showNextEpCard && onPlayNextEpisode && (
+        <button className="next-ep-card" onClick={onPlayNextEpisode}>
+          <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1, opacity: 0.7 }}>
+            {t("player.up_next")}
+          </div>
+          <div style={{ fontSize: 15, fontWeight: 600, marginTop: 4 }}>{nextEpisodeTitle}</div>
+        </button>
+      )}
+
+      {/* Top HUD */}
+      <div className={`player-hud-top ${hudVisible ? "visible" : ""}`}>
+        <div style={{ display: "flex", alignItems: "center" }}>
+          <button className="icon-btn" onClick={onBack} title={t("common.back")} style={{ marginRight: 14 }}>
+            <ArrowLeft size={22} />
+          </button>
+          <div>
+            <div style={{ fontSize: 22, fontWeight: 700 }}>{title}</div>
+            {subtitle && (
+              <div style={{ fontSize: 14, color: "rgba(243,244,247,0.75)", marginTop: 2 }}>{subtitle}</div>
+            )}
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center" }}>
+          <span className="pill-badge" style={{ marginRight: 10 }}>
+            {formatClock(nowClock)}
+            {duration > 0 ? ` · ${t("player.ends_at", { time: formatClock(endClock) })}` : ""}
+          </span>
+          {curStream && (
+            <span className="pill-badge">
+              {curStream.quality}
+              {curStream.hdr ? ` · ${curStream.hdr}` : ""}
+              {curStream.audio ? ` · ${curStream.audio}` : ""}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom HUD */}
+      <div className={`player-hud-bottom ${hudVisible ? "visible" : ""}`}>
+        <div className="seek-bar-wrap">
+          <div className="seek-bar-bg">
+            <div className="seek-bar-buffer" style={{ width: `${bufferPct}%` }} />
+            <div className="seek-bar-fill" style={{ width: `${progressPct}%` }} />
+            {markers.map((mk, idx) => {
+              if (!duration) return null;
+              const left = Math.min(100, Math.max(0, (mk.timeMs / 1000 / duration) * 100));
+              return (
+                <div
+                  key={idx}
+                  className="seek-marker-dot"
+                  style={{ left: `${left}%` }}
+                  title={mk.title}
+                />
+              );
+            })}
+          </div>
+          <input
+            type="range"
+            className="seek-input"
+            tabIndex={-1}
+            data-tv-ignore="true"
+            min={0}
+            max={Math.max(1, duration)}
+            step={1}
+            value={Math.min(timePos, Math.max(1, duration))}
+            onChange={(e) => onSeek(Number(e.target.value))}
+          />
+        </div>
+
+        <div className="player-controls-row">
+          <div style={{ display: "flex", alignItems: "center" }}>
+            <button className="icon-btn" onClick={() => onSeek(Math.max(0, timePos - 10))} style={{ marginRight: 8 }}>
+              <RotateCcw size={20} />
+            </button>
+            <button className="icon-btn primary-play-btn" onClick={onTogglePause} style={{ marginRight: 8 }}>
+              {paused ? <Play size={22} /> : <Pause size={22} />}
+            </button>
+            <button
+              className="icon-btn"
+              onClick={() => onSeek(Math.min(duration || timePos + 10, timePos + 10))}
+              style={{ marginRight: 12 }}
+            >
+              <RotateCw size={20} />
+            </button>
+            <button className="icon-btn" onClick={onToggleMute} style={{ marginRight: 14 }}>
+              {muted ? <VolumeX size={20} /> : <Volume2 size={20} />}
+            </button>
+            <span style={{ fontSize: 15, fontVariantNumeric: "tabular-nums" }}>
+              {fmtTime(timePos)} / {fmtTime(duration)}
+            </span>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center" }}>
+            {subAutoSyncStatus && (
+              <span className="pill-badge" style={{ marginRight: 10, fontSize: 12 }}>
+                {subAutoSyncStatus}
+              </span>
+            )}
+            <button
+              className="btn-secondary"
+              style={{ marginRight: 8 }}
+              onClick={onSwitchNextStream}
+              title={t("player.switch_stream")}
+            >
+              <FastForward size={15} style={{ marginRight: 6, verticalAlign: "middle" }} />
+              {t("player.switch_stream")}
+            </button>
+            <button
+              className="btn-secondary"
+              style={{ marginRight: 8 }}
+              onClick={() => setDrawer(drawer === "sources" ? "none" : "sources")}
+            >
+              <Layers size={15} style={{ marginRight: 6, verticalAlign: "middle" }} />
+              {t("common.sources")}
+            </button>
+            <button
+              className="btn-secondary"
+              onClick={() => setDrawer(drawer === "subs" ? "none" : "subs")}
+            >
+              <Subtitles size={15} style={{ marginRight: 6, verticalAlign: "middle" }} />
+              {t("player.audio_subs")}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Audio & Subtitles Drawer */}
+      {drawer === "subs" && (
+        <div className="player-drawer">
+          <div className="drawer-header">
+            <div style={{ fontSize: 18, fontWeight: 700 }}>{t("player.audio_subs")}</div>
+            <button className="icon-btn" aria-label={t("common.close")} onClick={() => setDrawer("none")}>
+              <X size={20} />
+            </button>
+          </div>
+
+          {embeddedAudioTracks.length > 0 && (
+            <div style={{ marginBottom: 18 }}>
+              <div className="drawer-section-label">{t("player.audio_track")}</div>
+              {embeddedAudioTracks.map((tr) => (
+                <button
+                  key={tr.id}
+                  className={`drawer-item ${tr.selected ? "active" : ""}`}
+                  onClick={() => onSelectAudioTrack(tr.id)}
+                >
+                  <span>{tr.label || tLangName(tr.lang) || `#${tr.id + 1}`}</span>
+                  <span style={{ fontSize: 12, opacity: 0.7 }}>{tr.lang}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div style={{ marginBottom: 18 }}>
+            <div className="drawer-section-label">{t("player.subtitles")}</div>
+            <button
+              className={`drawer-item ${!activeSubLabel && !activeSubLang ? "active" : ""}`}
+              onClick={onSelectSubOff}
+            >
+              <span>{t("common.off")}</span>
+            </button>
+
+            {visibleEmbeddedSubs.map((tr) => (
+              <button
+                key={`emb-${tr.id}`}
+                className={`drawer-item ${tr.selected ? "active" : ""}`}
+                onClick={() => onSelectEmbeddedSub(tr.id)}
+              >
+                <span>{tr.label || tLangName(tr.lang) || `#${tr.id + 1}`}</span>
+                <span style={{ fontSize: 12, opacity: 0.7 }}>{t("player.in_file")}</span>
+              </button>
+            ))}
+
+            <input
+              className="input-field"
+              placeholder={t("player.search_all_langs")}
+              value={subFilter}
+              onChange={(e) => setSubFilter(e.target.value)}
+              style={{ width: "100%", marginTop: 10, marginBottom: 8 }}
+            />
+
+            {addonSubsLoading && (
+              <div style={{ fontSize: 13, color: "var(--text-muted)", padding: "6px 0" }}>
+                {t("player.loading_subs")}
+              </div>
+            )}
+
+            {visibleGroups.map((g) => {
+              const isSelected = Boolean(activeSubLang && langMatches(activeSubLang, g.code));
+              const prioIdx = preferredCodes.findIndex((p) => p === g.code);
+              const isExpanded = expandedLangCode === g.code;
+              const foundLang = findWorldLang(g.code);
+              const displayName = foundLang ? (lang === "ko" ? foundLang.koName : foundLang.name) : g.name;
+              const rankedFiles = isExpanded
+                ? rankSubtitleCandidates(g.candidates, { releaseText: curStream?.release || "" })
+                : [];
+              return (
+                <div key={g.code} style={{ marginBottom: 6 }}>
+                  <div style={{ display: "flex", alignItems: "center" }}>
+                    <button
+                      className={`drawer-item ${isSelected ? "active" : ""}`}
+                      style={{ flex: 1, marginBottom: 0, marginRight: 6 }}
+                      onClick={() => {
+                        const ranked = rankSubtitleCandidates(g.candidates, {
+                          releaseText: curStream?.release || "",
+                        });
+                        if (ranked[0]) onSelectAddonSubtitle(ranked[0]);
+                      }}
+                    >
+                      <span>
+                        {prioIdx >= 0 ? `#${prioIdx + 1} ` : ""}
+                        {displayName}
+                      </span>
+                      <span style={{ fontSize: 12, opacity: 0.7 }}>
+                        {t("player.files_count", { count: g.count })}
+                      </span>
+                    </button>
+                    <button
+                      className="btn-secondary"
+                      style={{ padding: "9px 10px", fontSize: 12 }}
+                      onClick={() => setExpandedLangCode(isExpanded ? null : g.code)}
+                    >
+                      {isExpanded ? t("common.hide") : t("common.files")}
+                    </button>
+                  </div>
+                  {isExpanded && (
+                    <div style={{ paddingLeft: 10, paddingTop: 6 }}>
+                      {rankedFiles.slice(0, 12).map((cand, fi) => (
+                        <button
+                          key={`${cand.id}-${fi}`}
+                          className="drawer-item"
+                          style={{ fontSize: 12, padding: "8px 10px", display: "block", textAlign: "left" }}
+                          onClick={() => onSelectAddonSubtitle(cand)}
+                        >
+                          <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {cand.label || cand.releaseName || `${t("player.subtitles")} ${fi + 1}`}
+                          </div>
+                          <div style={{ opacity: 0.65, fontSize: 11, marginTop: 2 }}>
+                            {cand.addonName}
+                            {cand.matchType === "h" ? ` · ${t("player.hash_match")}` : ""}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 14 }}>
+            <div className="drawer-section-label">{t("player.timing_appearance")}</div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+              <span style={{ fontSize: 13 }}>
+                {t("player.delay", { val: `${subDelaySec >= 0 ? "+" : ""}${subDelaySec.toFixed(1)}` })}
+              </span>
+              <div style={{ display: "flex", alignItems: "center" }}>
+                <button className="btn-secondary" style={{ padding: "5px 10px", marginRight: 6 }} onClick={onAutoSyncNow}>
+                  <RefreshCw size={13} style={{ marginRight: 4, verticalAlign: "middle" }} />
+                  {t("player.auto_sync")}
+                </button>
+                <button className="btn-secondary" style={{ padding: "5px 10px", marginRight: 6 }} onClick={onSubDelayReset}>
+                  0s
+                </button>
+                <button className="btn-secondary" style={{ padding: "5px 10px", marginRight: 6 }} onClick={() => onSubDelayChange(-0.5)}>
+                  -0.5s
+                </button>
+                <button className="btn-secondary" style={{ padding: "5px 10px" }} onClick={() => onSubDelayChange(0.5)}>
+                  +0.5s
+                </button>
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+              <span style={{ fontSize: 13 }}>{t("player.color")}</span>
+              <div style={{ display: "flex" }}>
+                {[
+                  { label: t("sub.color_white"), val: "#FFFFFF" },
+                  { label: t("sub.color_yellow"), val: "#FDE047" },
+                  { label: t("sub.color_cyan"), val: "#67E8F9" },
+                  { label: t("sub.color_green"), val: "#86EFAC" },
+                ].map((c) => (
+                  <button
+                    key={c.val}
+                    className={`tab-btn ${subColor.toUpperCase() === c.val ? "active" : ""}`}
+                    style={{ padding: "4px 8px", fontSize: 12, marginLeft: 5 }}
+                    onClick={() => onSubColorChange(c.val)}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+              <span style={{ fontSize: 13 }}>{t("player.position")}</span>
+              <div style={{ display: "flex" }}>
+                {[
+                  { label: t("sub.pos_top"), val: 12 },
+                  { label: t("sub.pos_raised"), val: 80 },
+                  { label: t("sub.pos_default"), val: 90 },
+                ].map((p) => (
+                  <button
+                    key={p.val}
+                    className={`tab-btn ${subPos === p.val ? "active" : ""}`}
+                    style={{ padding: "4px 9px", fontSize: 12, marginLeft: 5 }}
+                    onClick={() => onSubPosChange(p.val)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+              <span style={{ fontSize: 13 }}>{t("player.size")}</span>
+              <div style={{ display: "flex" }}>
+                {[0.8, 1.0, 1.25, 1.5].map((sc) => (
+                  <button
+                    key={sc}
+                    className={`tab-btn ${subScale === sc ? "active" : ""}`}
+                    style={{ padding: "4px 9px", fontSize: 12, marginLeft: 5 }}
+                    onClick={() => onSubScaleChange(sc)}
+                  >
+                    {sc}x
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <span style={{ fontSize: 13 }}>{t("player.speed")}</span>
+              <div style={{ display: "flex" }}>
+                {[0.75, 1.0, 1.25, 1.5, 2.0].map((sp) => (
+                  <button
+                    key={sp}
+                    className={`tab-btn ${playbackSpeed === sp ? "active" : ""}`}
+                    style={{ padding: "4px 8px", fontSize: 12, marginLeft: 5 }}
+                    onClick={() => onSpeedChange(sp)}
+                  >
+                    {sp}x
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sources Drawer */}
+      {drawer === "sources" && (
+        <div className="player-drawer">
+          <div className="drawer-header">
+            <div style={{ fontSize: 18, fontWeight: 700 }}>
+              {t("common.sources")} ({streams.length})
+            </div>
+            <button className="icon-btn" aria-label={t("common.close")} onClick={() => setDrawer("none")}>
+              <X size={20} />
+            </button>
+          </div>
+          {streams.map((st, idx) => {
+            const warn = formatWarning(st);
+            return (
+              <button
+                key={idx}
+                className={`drawer-item ${idx === currentStreamIdx ? "active" : ""}`}
+                style={{ display: "block", textAlign: "left" }}
+                onClick={() => {
+                  onSelectStream(idx);
+                  setDrawer("none");
+                }}
+              >
+                <div style={{ fontWeight: 600, fontSize: 14 }}>
+                  {st.quality}
+                  {st.hdr ? ` · ${st.hdr}` : ""}
+                  {st.audio ? ` · ${st.audio}` : ""}
+                  {st.sizeLabel !== "—" ? ` · ${st.sizeLabel}` : ""}
+                </div>
+                <div style={{ fontSize: 12, opacity: 0.7, marginTop: 2 }}>
+                  {st.addonName} · {st.release}
+                </div>
+                {warn && (
+                  <div style={{ fontSize: 11, color: "#fbbf24", marginTop: 3 }}>
+                    ⚠ {warn}
+                  </div>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};

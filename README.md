@@ -1,4 +1,12 @@
-# Alder Direct for LG webOS (Zero-P2P Edition)
+# Alder Direct for LG webOS (Archived — Consolidated into `Alder-webOS`)
+
+> **This repository has been consolidated into [mountaincastle47/Alder-webOS](https://github.com/mountaincastle47/Alder-webOS) as a `--no-p2p` build flavor.**
+>
+> - **Download latest `.ipk`:** Go to [Alder-webOS Releases](https://github.com/mountaincastle47/Alder-webOS/releases/latest) and download **`com.mountaincastle47.alderdirect_<version>_all.ipk`**.
+> - **Build from source:** In `Alder-webOS`, run `npm run package:ipk:nop2p` (or `npm run package:ipk:all` for both editions).
+> - **Same App ID & Service ID:** `com.mountaincastle47.alderdirect` / `com.mountaincastle47.alderdirect.service` (upgrades cleanly in place and can coexist side-by-side with Standard Alder).
+
+---
 
 A **direct HTTP/HTTPS-only** edition of [Alder-webOS](https://github.com/mountaincastle47/Alder-webOS) built for households and Debrid/HTTP-addon setups that want **zero BitTorrent / P2P streaming code** shipped in the app.
 

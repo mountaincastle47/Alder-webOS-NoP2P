@@ -21,7 +21,7 @@ A **direct HTTP/HTTPS-only** edition of [Alder-webOS](https://github.com/mountai
 ## Install
 Download the latest `.ipk` from [Releases](https://github.com/mountaincastle47/Alder-webOS-NoP2P/releases) and install via **webOS Dev Manager** or:
 ```powershell
-ares-install -d <device> com.mountaincastle47.alderdirect_1.0.0_all.ipk
+ares-install -d <device> com.mountaincastle47.alderdirect_<version>_all.ipk
 ```
 
 ## Build & Verify

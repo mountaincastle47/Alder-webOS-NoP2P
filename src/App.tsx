@@ -1527,6 +1527,8 @@ export const App: React.FC = () => {
             heroItems={heroPool.slice(0, 6)}
             hideHero={heroSource === "off"}
             hideRatings={hideRatings}
+            posterRatings={activeProfile.settings.posterRatings !== false}
+            rpdbApiKey={activeProfile.settings.rpdbApiKey}
             continueWatching={continueWatching}
             rails={rails}
             loading={loadingCatalogs}
@@ -1549,6 +1551,8 @@ export const App: React.FC = () => {
             hero={(movieRails[0] && movieRails[0].items[0]) || null}
             hideHero={heroSource === "off"}
             hideRatings={hideRatings}
+            posterRatings={activeProfile.settings.posterRatings !== false}
+            rpdbApiKey={activeProfile.settings.rpdbApiKey}
             continueWatching={movieCw}
             rails={movieRails}
             loading={loadingCatalogs}
@@ -1571,6 +1575,8 @@ export const App: React.FC = () => {
             hero={(showRails[0] && showRails[0].items[0]) || null}
             hideHero={heroSource === "off"}
             hideRatings={hideRatings}
+            posterRatings={activeProfile.settings.posterRatings !== false}
+            rpdbApiKey={activeProfile.settings.rpdbApiKey}
             continueWatching={showCw}
             rails={showRails}
             loading={loadingCatalogs}
@@ -1594,6 +1600,8 @@ export const App: React.FC = () => {
             heroItems={(animeRails[0]?.items || []).slice(0, 6)}
             hideHero={heroSource === "off"}
             hideRatings={hideRatings}
+            posterRatings={activeProfile.settings.posterRatings !== false}
+            rpdbApiKey={activeProfile.settings.rpdbApiKey}
             continueWatching={[]}
             rails={animeRails}
             loading={loadingCatalogs}
@@ -1605,6 +1613,8 @@ export const App: React.FC = () => {
           <DiscoverPage
             addons={addons}
             hideRatings={hideRatings}
+            posterRatings={activeProfile.settings.posterRatings !== false}
+            rpdbApiKey={activeProfile.settings.rpdbApiKey}
             onOpenDetails={(item) => setSelectedItem(item)}
             onPlayNow={(item) => void openPlayOrSources(item, item.id, false, undefined, 0)}
           />
@@ -1613,6 +1623,8 @@ export const App: React.FC = () => {
             profileId={activeProfile.id}
             addons={addons}
             hideRatings={hideRatings}
+            posterRatings={activeProfile.settings.posterRatings !== false}
+            rpdbApiKey={activeProfile.settings.rpdbApiKey}
             state={searchState}
             onChangeState={setSearchState}
             onOpenDetails={(item) => setSelectedItem(item)}
@@ -1622,6 +1634,8 @@ export const App: React.FC = () => {
           <LibraryPage
             items={libraryItems}
             hideRatings={hideRatings}
+            posterRatings={activeProfile.settings.posterRatings !== false}
+            rpdbApiKey={activeProfile.settings.rpdbApiKey}
             onOpenDetails={(item) => setSelectedItem(item)}
             onPlayNow={(item) => void openPlayOrSources(item, item.id, false, undefined, 0)}
           />
